@@ -1,0 +1,46 @@
+version: '3.8'
+
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        # Defaults to public PyPI. If your environment blocks pypi.org (e.g. a
+        # corporate DNS sinkhole), export PIP_INDEX_URL to point at an internal
+        # mirror before `docker compose build`.
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+    container_name: aibi-backend
+    ports:
+      - "5000:5000"
+    volumes:
+      # Mount source code for live reloading
+      - ./backend/app.py:/app/app.py:ro
+      - ./backend/.env:/app/.env:ro
+      # Exclude venv to avoid conflicts
+    environment:
+      - FLASK_ENV=development
+      - FLASK_DEBUG=1
+      - PYTHONUNBUFFERED=1
+    networks:
+      - aibi-network
+    restart: unless-stopped
+    command: python app.py
+
+  nginx:
+    image: nginx:alpine
+    container_name: aibi-nginx
+    ports:
+      - "443:443"
+    volumes:
+      - ./backend/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+    depends_on:
+      - backend
+    networks:
+      - aibi-network
+    restart: unless-stopped
+
+networks:
+  aibi-network:
+    driver: bridge

@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Streaming Viewer</title>
+  <style>
+    body { margin: 0; font-family: -apple-system, system-ui, sans-serif; background: #0e1117; color: #e6e6e6; }
+    header { padding: 12px 20px; background: #1b1f27; border-bottom: 1px solid #2a2f3a; }
+    header h1 { margin: 0; font-size: 18px; }
+    .cols { display: flex; gap: 16px; padding: 16px; height: calc(100vh - 90px); box-sizing: border-box; }
+    .panel { flex: 1; background: #161a22; border: 1px solid #2a2f3a; border-radius: 8px; padding: 16px; overflow: auto; }
+    .panel h2 { margin: 0 0 12px; font-size: 14px; color: #9aa4b2; text-transform: uppercase; letter-spacing: .05em; }
+    .kpi { font-size: 42px; font-weight: 700; }
+    .kpi.fresh { color: #3fb950; } .kpi.stale { color: #f85149; }
+    .sub { color: #8b949e; font-size: 13px; margin-top: 4px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 13px; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #21262d; }
+    th { color: #8b949e; font-weight: 500; }
+    #dash { width: 100%; height: 100%; min-height: 400px; border: none; background: #fff; border-radius: 4px; }
+    .err { color: #f85149; font-size: 12px; white-space: pre-wrap; }
+    .pulse { display:inline-block; width:8px; height:8px; border-radius:50%; background:#3fb950; margin-right:6px; animation: p 1s infinite; }
+    @keyframes p { 0%,100%{opacity:1} 50%{opacity:.3} }
+  </style>
+</head>
+<body>
+  <header><h1>Streaming Viewer — mTLS embedding test</h1></header>
+  <div class="cols">
+    <div class="panel">
+      <h2><span class="pulse"></span>API-driven (React → FastAPI → SQL warehouse)</h2>
+      <div id="api-root">Loading…</div>
+    </div>
+    <div class="panel">
+      <h2>Embedded AI/BI Dashboard (aibi-client SDK)</h2>
+      <div id="dash-err" class="err"></div>
+      <div id="dash">Loading dashboard…</div>
+    </div>
+    <div class="panel">
+      <h2>Manual iframe + autoRefreshMinuteInterval=1 (test)</h2>
+      <div id="dash2-err" class="err"></div>
+      <iframe id="dash2" style="width:100%;height:calc(100% - 20px);border:none;background:#fff;border-radius:4px;"></iframe>
+    </div>
+  </div>
+
+  <script>
+    // ---- Panel 1: API-driven polling ----
+    const apiRoot = document.getElementById('api-root');
+    async function pollApi() {
+      try {
+        const r = await fetch('/api/live', { cache: 'no-store' });
+        const d = await r.json();
+        const secs = Number(d.seconds_since_last);
+        const cls = secs <= 15 ? 'fresh' : 'stale';
+        const rows = (d.recent || []).map(e =>
+          `<tr><td>${e.event_time?.replace('T',' ').replace('Z','')}</td><td>${e.machine_id}</td><td>${e.metric_value}</td></tr>`
+        ).join('');
+        apiRoot.innerHTML = `
+          <div class="kpi ${cls}">${secs}s</div>
+          <div class="sub">since last event · ${d.total_events} total · client fetched ${new Date().toLocaleTimeString()}</div>
+          <table><thead><tr><th>event_time</th><th>machine</th><th>value</th></tr></thead><tbody>${rows}</tbody></table>`;
+      } catch (e) { apiRoot.innerHTML = `<div class="err">API error: ${e}</div>`; }
+    }
+    pollApi();
+    setInterval(pollApi, 5000);  // poll every 5s
+
+    // ---- Panel 2: embedded dashboard ----
+    (async () => {
+      const errEl = document.getElementById('dash-err');
+      try {
+        const cfg = await (await fetch('/api/config')).json();
+        const tok = await (await fetch('/api/dashboard-token')).json();
+        if (tok.error) { errEl.textContent = tok.error; return; }
+        const { DatabricksDashboard } = await import('https://esm.sh/@databricks/aibi-client@1.0.0');
+        const dash = new DatabricksDashboard({
+          instanceUrl: cfg.workspace_url,
+          workspaceId: cfg.workspace_id,
+          dashboardId: cfg.dashboard_id,
+          token: tok.embed_token,
+          container: document.getElementById('dash'),
+          getNewToken: async () => (await (await fetch('/api/dashboard-token')).json()).embed_token,
+        });
+        await dash.initialize();
+      } catch (e) { errEl.textContent = 'Dashboard error: ' + (e?.message || e); }
+    })();
+
+    // ---- Panel 3: hand-built iframe with autoRefreshMinuteInterval ----
+    // Replicates the SDK's iframe URL (token in #hash, o=workspaceId) but adds
+    // &autoRefreshMinuteInterval=1 to test whether the dashboard app honors it
+    // for hands-free refresh with no page reload.
+    (async () => {
+      const err2 = document.getElementById('dash2-err');
+      try {
+        const cfg = await (await fetch('/api/config')).json();
+        const tok = await (await fetch('/api/dashboard-token')).json();
+        if (tok.error) { err2.textContent = tok.error; return; }
+        const u = new URL(cfg.workspace_url);
+        u.pathname = `/embed/dashboardsv3/${cfg.dashboard_id}`;
+        u.searchParams.append('o', cfg.workspace_id);
+        u.searchParams.append('autoRefreshMinuteInterval', '1');
+        u.hash = `#token=${tok.embed_token}`;
+        document.getElementById('dash2').src = u.href;
+      } catch (e) { err2.textContent = 'iframe error: ' + (e?.message || e); }
+    })();
+  </script>
+</body>
+</html>
