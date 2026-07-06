@@ -77,55 +77,90 @@ HOP_BY_HOP = {
 }
 
 
-# --- Token cache -------------------------------------------------------------
+# --- Per-SP token cache ------------------------------------------------------
 
 class _TokenCache:
-    """Mints a service-principal OAuth token and caches it until near expiry.
+    """Mints and caches service-principal OAuth tokens, one per client_id.
 
-    A single token is shared across all requests/devices: the proxy
-    authenticates AS the service principal, not as the end device. Refresh is
-    guarded by a lock so a burst of requests triggers at most one mint.
+    Each service principal (identified by client_id) gets its own cached token,
+    expiry, and refresh lock — so different device certs can authenticate as
+    different SPs, and Databricks sees a distinct identity per device. A burst
+    of requests for the same SP triggers at most one mint.
     """
 
     def __init__(self):
-        self._lock = threading.Lock()
-        self._token = None
-        self._expires_at = 0  # epoch seconds
+        self._lock = threading.Lock()        # guards the _entries dict
+        self._entries = {}                   # client_id -> {token, expires_at, lock}
 
-    def get(self):
-        # Fast path: valid token, no lock needed.
-        if self._token and time.time() < self._expires_at - TOKEN_REFRESH_SKEW:
-            return self._token
+    def _entry(self, client_id):
+        # Get (or create) the per-SP entry; the dict mutation is quick-locked.
         with self._lock:
-            # Re-check inside the lock in case another thread just refreshed.
-            if self._token and time.time() < self._expires_at - TOKEN_REFRESH_SKEW:
-                return self._token
-            self._refresh()
-            return self._token
+            if client_id not in self._entries:
+                self._entries[client_id] = {'token': None, 'expires_at': 0,
+                                            'lock': threading.Lock()}
+            return self._entries[client_id]
 
-    def _refresh(self):
-        if not all([WORKSPACE_URL, CLIENT_ID, CLIENT_SECRET]):
+    def get(self, client_id, client_secret):
+        entry = self._entry(client_id)
+        # Fast path: valid token for this SP, no per-SP lock needed.
+        if entry['token'] and time.time() < entry['expires_at'] - TOKEN_REFRESH_SKEW:
+            return entry['token']
+        with entry['lock']:
+            if entry['token'] and time.time() < entry['expires_at'] - TOKEN_REFRESH_SKEW:
+                return entry['token']
+            self._refresh(client_id, client_secret, entry)
+            return entry['token']
+
+    @staticmethod
+    def _refresh(client_id, client_secret, entry):
+        if not all([WORKSPACE_URL, client_id, client_secret]):
             raise RuntimeError(
-                "Missing Databricks config: DATABRICKS_WORKSPACE_URL, "
-                "DATABRICKS_CLIENT_ID, DATABRICKS_CLIENT_SECRET must be set."
+                "Missing Databricks config: DATABRICKS_WORKSPACE_URL and a "
+                "client_id/client_secret must be set."
             )
         resp = requests.post(
             f"{WORKSPACE_URL}/oidc/v1/token",
-            auth=(CLIENT_ID, CLIENT_SECRET),
+            auth=(client_id, client_secret),
             data={'grant_type': 'client_credentials', 'scope': 'all-apis'},
             timeout=30,
         )
         if resp.status_code != 200:
             raise RuntimeError(
-                f"Token mint failed: {resp.status_code} - {resp.text}"
+                f"Token mint failed for {client_id}: {resp.status_code} - {resp.text}"
             )
         data = resp.json()
-        self._token = data['access_token']
-        self._expires_at = time.time() + int(data.get('expires_in', 3600))
-        print(f"✅ Minted SP token (expires in {data.get('expires_in', 3600)}s)")
+        entry['token'] = data['access_token']
+        entry['expires_at'] = time.time() + int(data.get('expires_in', 3600))
+        print(f"✅ Minted SP token for {client_id} (expires in {data.get('expires_in', 3600)}s)")
 
 
 _token_cache = _TokenCache()
+
+
+# Map a client cert Subject DN -> {client_id, client_secret} so each device
+# authenticates to Databricks as its OWN service principal. Falls back to the
+# default DATABRICKS_CLIENT_ID/SECRET for any cert not listed here.
+def _load_subject_to_sp():
+    raw = os.environ.get('MTLS_SUBJECT_TO_SP_JSON')
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return {_normalize_dn(k): v for k, v in parsed.items()}
+    except (json.JSONDecodeError, AttributeError) as exc:
+        print(f"⚠️  Invalid MTLS_SUBJECT_TO_SP_JSON: {exc}")
+        return {}
+
+
+SUBJECT_TO_SP = _load_subject_to_sp()
+
+
+def _creds_for_subject(subject_dn):
+    """Return (client_id, client_secret) for a cert subject, or the default SP."""
+    creds = SUBJECT_TO_SP.get(_normalize_dn(subject_dn))
+    if creds and creds.get('client_id') and creds.get('client_secret'):
+        return creds['client_id'], creds['client_secret']
+    return CLIENT_ID, CLIENT_SECRET
 
 
 # --- mTLS identity (device context) ------------------------------------------
@@ -164,8 +199,11 @@ def proxy(path):
     if not app_url:
         return Response("No app configured for this certificate", status=500)
 
+    # Resolve THIS device's service principal (fallback to the default SP), so
+    # the device authenticates to Databricks as its own identity.
+    client_id, client_secret = _creds_for_subject(subject_dn)
     try:
-        token = _token_cache.get()
+        token = _token_cache.get(client_id, client_secret)
     except Exception as exc:  # noqa: BLE001 - surface mint errors to the device
         print(f"❌ Token mint error: {exc}")
         return Response(f"Auth error: {exc}", status=502)

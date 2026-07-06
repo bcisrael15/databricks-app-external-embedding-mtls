@@ -1,0 +1,15 @@
+command:
+  - "uvicorn"
+  - "app:app"
+  - "--host"
+  - "0.0.0.0"
+  - "--port"
+  - "8000"
+
+# Fill in for your workspace before deploying.
+env:
+  - name: WAREHOUSE_ID
+    value: "<your-sql-warehouse-id>"
+  # Optional: default query the homepage runs as the forwarded caller identity.
+  - name: DEMO_QUERY
+    value: "SELECT * FROM <catalog>.<schema>.<table> LIMIT 20"

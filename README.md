@@ -172,6 +172,39 @@ openssl x509 -req -in certs/factory-tv-02.csr -CA certs/ca.crt -CAkey certs/ca.k
 > To demo two certs, use a fresh browser session (or an Incognito window) for
 > each — you can't switch certs live within one session.
 
+## One Service Principal per Device (per-cert identity)
+
+By default every device authenticates to Databricks as the single SP in
+`DATABRICKS_CLIENT_ID`/`SECRET`. To give each device its **own** service
+principal — so Databricks sees a distinct identity per device and enforces
+per-device data access — map each cert Subject DN to its own credentials via
+`MTLS_SUBJECT_TO_SP_JSON` in `backend/.env`:
+
+```env
+MTLS_SUBJECT_TO_SP_JSON={"CN=factory-tv-01,O=Example Corp":{"client_id":"<sp1-id>","client_secret":"<sp1-secret>"},"CN=factory-tv-02,O=Example Corp":{"client_id":"<sp2-id>","client_secret":"<sp2-secret>"}}
+```
+
+Any cert not listed falls back to the default `DATABRICKS_CLIENT_ID`/`SECRET`.
+The proxy mints and caches a token **per service principal**. Each SP needs
+`CAN_USE` on the target app plus whatever Unity Catalog grants that device
+should have.
+
+### Per-device data access via OBO
+
+Combined with **On-Behalf-Of (OBO)** authorization on the app, this yields
+per-device data access **enforced by Databricks** (not app code):
+
+1. The proxy authenticates as the device's SP; Databricks forwards that SP's
+   token to the app in the `x-forwarded-access-token` header.
+2. The app uses that forwarded token for its data/SQL calls.
+3. Databricks runs the query **as that SP** and enforces its UC grants.
+
+So the same app, queried by two different device certs, returns different data
+(or a permission error) depending on each SP's grants. See
+[`apps/obo-whoami/OBO-FINDINGS.md`](apps/obo-whoami/OBO-FINDINGS.md) for the full
+findings, including the distinction between a scope error and a permission error,
+and the requirement that the app actually consume the forwarded token.
+
 ## Caveats
 
 This is an **unofficial** approach. Set expectations accordingly:
